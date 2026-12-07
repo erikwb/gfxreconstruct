@@ -1063,7 +1063,7 @@ void VulkanStateTracker::TrackUpdateDescriptorSets(uint32_t                    w
                     case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
                     case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
                     {
-                        const bool is_storage = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                        const bool is_storage = write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 
                         format::HandleId*   dst_view_ids = &binding.handle_ids[current_dst_array_element];
                         VkBufferView*       dst_info     = is_storage
@@ -1366,21 +1366,28 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
                 bool* written_start = &binding.written[current_array_element];
                 std::fill(written_start, written_start + current_writes, true);
 
-                if (binding.type != entry.type)
+                VkDescriptorType descriptor_type = binding.type;
+                if (binding.type == VK_DESCRIPTOR_TYPE_MUTABLE_VALVE)
+                {
+                    VkDescriptorType* mutable_type_start = &binding.mutable_type[current_array_element];
+                    std::fill(mutable_type_start, mutable_type_start + current_writes, entry.type);
+                    descriptor_type = entry.type;
+                }
+                else if (binding.type != entry.type)
                 {
                     GFXRECON_LOG_WARNING("%s() Descriptors mismatch: %u != %u", __func__, binding.type, entry.type);
                 }
-                const bool immutable_image = binding.type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                                             binding.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                                             binding.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                                             binding.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+                const bool immutable_image = descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                                             descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                                             descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                                             descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 
                 assert((immutable_image && binding.images != nullptr) ||
                        (!immutable_image && binding.storage_images != nullptr));
 
                 format::HandleId* dst_sampler_ids = nullptr;
-                if (binding.type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                    binding.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                    descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                 {
                     GFXRECON_ASSERT(binding.sampler_ids != nullptr);
                     dst_sampler_ids = &binding.sampler_ids[current_array_element];
@@ -1393,14 +1400,14 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
                 for (uint32_t i = 0; i < current_writes; ++i)
                 {
                     auto image_info = reinterpret_cast<const VkDescriptorImageInfo*>(src_address);
-                    if ((binding.type == VK_DESCRIPTOR_TYPE_SAMPLER) ||
-                        (binding.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
+                    if ((descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER) ||
+                        (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
                     {
                         dst_sampler_ids[i] =
                             vulkan_wrappers::GetWrappedId<vulkan_wrappers::SamplerWrapper>(image_info->sampler);
                     }
 
-                    if (binding.type != VK_DESCRIPTOR_TYPE_SAMPLER)
+                    if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER)
                     {
                         dst_image_ids[i] =
                             vulkan_wrappers::GetWrappedId<vulkan_wrappers::ImageViewWrapper>(image_info->imageView);
@@ -1441,12 +1448,14 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
             {
                 auto& binding = wrapper->bindings[current_binding];
 
-                if (binding.type != entry.type)
+                const VkDescriptorType descriptor_type =
+                    (binding.type == VK_DESCRIPTOR_TYPE_MUTABLE_VALVE) ? entry.type : binding.type;
+                if ((binding.type != VK_DESCRIPTOR_TYPE_MUTABLE_VALVE) && (binding.type != entry.type))
                 {
                     GFXRECON_LOG_WARNING("%s() Descriptors mismatch: %u != %u", __func__, binding.type, entry.type);
                 }
-                const bool immutable_buffer = binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-                                              binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                const bool immutable_buffer = descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                                              descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 
                 if (immutable_buffer)
                 {
@@ -1454,8 +1463,8 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
                 }
                 else
                 {
-                    GFXRECON_ASSERT(binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
-                                    binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    GFXRECON_ASSERT(descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                                    descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
                     GFXRECON_ASSERT(binding.storage_buffers != nullptr);
                 }
 
@@ -1466,6 +1475,12 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
 
                 bool* written_start = &binding.written[current_array_element];
                 std::fill(written_start, written_start + current_writes, true);
+
+                if (binding.type == VK_DESCRIPTOR_TYPE_MUTABLE_VALVE)
+                {
+                    VkDescriptorType* mutable_type_start = &binding.mutable_type[current_array_element];
+                    std::fill(mutable_type_start, mutable_type_start + current_writes, entry.type);
+                }
 
                 format::HandleId*       dst_buffer_ids = &binding.handle_ids[current_array_element];
                 VkDescriptorBufferInfo* dst_info       = immutable_buffer ? &binding.buffers[current_array_element]
@@ -1520,11 +1535,18 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
                 bool* written_start = &binding.written[current_array_element];
                 std::fill(written_start, written_start + current_writes, true);
 
-                if (binding.type != entry.type)
+                VkDescriptorType descriptor_type = binding.type;
+                if (binding.type == VK_DESCRIPTOR_TYPE_MUTABLE_VALVE)
+                {
+                    VkDescriptorType* mutable_type_start = &binding.mutable_type[current_array_element];
+                    std::fill(mutable_type_start, mutable_type_start + current_writes, entry.type);
+                    descriptor_type = entry.type;
+                }
+                else if (binding.type != entry.type)
                 {
                     GFXRECON_LOG_WARNING("%s() Descriptors mismatch: %u != %u", __func__, binding.type, entry.type);
                 }
-                const bool immutable_buffer = binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                const bool immutable_buffer = descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
 
                 GFXRECON_ASSERT(immutable_buffer ? binding.uniform_texel_buffer_views != nullptr
                                                  : binding.storage_texel_buffer_views != nullptr);
@@ -1582,6 +1604,12 @@ void VulkanStateTracker::TrackUpdateDescriptorSetWithTemplate(VkDescriptorSet   
 
                 bool* written_start = &binding.written[current_array_element];
                 std::fill(written_start, written_start + current_writes, true);
+
+                if (binding.type == VK_DESCRIPTOR_TYPE_MUTABLE_VALVE)
+                {
+                    VkDescriptorType* mutable_type_start = &binding.mutable_type[current_array_element];
+                    std::fill(mutable_type_start, mutable_type_start + current_writes, entry.type);
+                }
 
                 format::HandleId*           dst_view_ids = &binding.handle_ids[current_array_element];
                 VkAccelerationStructureKHR* dst_info     = &binding.acceleration_structures[current_array_element];
@@ -2976,6 +3004,61 @@ void VulkanStateTracker::TrackPipelineDescriptors(vulkan_wrappers::CommandBuffer
                         if (buf_view_wrapper != nullptr && buf_view_wrapper->buffer != nullptr)
                         {
                             command_wrapper->modified_assets.insert(buf_view_wrapper->buffer);
+                        }
+                    }
+                }
+                break;
+
+                case VK_DESCRIPTOR_TYPE_MUTABLE_VALVE:
+                {
+                    for (uint32_t a = 0; a < descriptor_binding.second.count; ++a)
+                    {
+                        if (!descriptor_binding.second.written[a])
+                        {
+                            continue;
+                        }
+
+                        switch (descriptor_binding.second.mutable_type[a])
+                        {
+                            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                            {
+                                vulkan_wrappers::ImageViewWrapper* img_view_wrapper =
+                                    vulkan_wrappers::GetWrapper<vulkan_wrappers::ImageViewWrapper>(
+                                        descriptor_binding.second.storage_images[a].imageView);
+                                if (img_view_wrapper != nullptr && img_view_wrapper->image != nullptr)
+                                {
+                                    command_wrapper->modified_assets.insert(img_view_wrapper->image);
+                                }
+                            }
+                            break;
+
+                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                            {
+                                vulkan_wrappers::BufferWrapper* buf_wrapper =
+                                    vulkan_wrappers::GetWrapper<vulkan_wrappers::BufferWrapper>(
+                                        descriptor_binding.second.storage_buffers[a].buffer);
+                                if (buf_wrapper != nullptr)
+                                {
+                                    command_wrapper->modified_assets.insert(buf_wrapper);
+                                }
+                            }
+                            break;
+
+                            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                            {
+                                vulkan_wrappers::BufferViewWrapper* buf_view_wrapper =
+                                    vulkan_wrappers::GetWrapper<vulkan_wrappers::BufferViewWrapper>(
+                                        descriptor_binding.second.storage_texel_buffer_views[a]);
+                                if (buf_view_wrapper != nullptr && buf_view_wrapper->buffer != nullptr)
+                                {
+                                    command_wrapper->modified_assets.insert(buf_view_wrapper->buffer);
+                                }
+                            }
+                            break;
+
+                            default:
+                                break;
                         }
                     }
                 }

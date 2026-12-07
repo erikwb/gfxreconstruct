@@ -578,3 +578,412 @@ TEST_CASE("TrackAccelerationStructureBuildCommand deep-copies geometries passed 
         CHECK(tlas_infos[1].second.offset == expected_ranges[1].primitiveOffset);
     }
 }
+
+namespace
+{
+struct MutableDescriptorSetObjects
+{
+    LogScope                             log_scope;
+    TrackedObjects                       objects;
+    gfxrecon::encode::VulkanStateTracker tracker;
+
+    VkDescriptorPool      descriptor_pool{ VK_NULL_HANDLE };
+    VkDescriptorSetLayout descriptor_set_layout{ VK_NULL_HANDLE };
+    VkDescriptorSet       descriptor_set{ VK_NULL_HANDLE };
+
+    std::vector<VkBufferView> buffer_views;
+    std::vector<VkImageView>  image_views;
+    std::vector<VkSampler>    samplers;
+
+    explicit MutableDescriptorSetObjects(uint32_t descriptor_count)
+    {
+        using namespace gfxrecon::encode;
+        using namespace gfxrecon::encode::vulkan_wrappers;
+
+        const VkDevice device = objects.GetDevice();
+
+        descriptor_pool = gfxrecon::format::FromHandleId<VkDescriptorPool>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, NoParentWrapper, DescriptorPoolWrapper>(
+            device, NoParentWrapper::kHandleValue, &descriptor_pool, GetNextTrackedHandleId);
+
+        descriptor_set_layout = gfxrecon::format::FromHandleId<VkDescriptorSetLayout>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, NoParentWrapper, DescriptorSetLayoutWrapper>(
+            device, NoParentWrapper::kHandleValue, &descriptor_set_layout, GetNextTrackedHandleId);
+
+        descriptor_set = gfxrecon::format::FromHandleId<VkDescriptorSet>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, DescriptorPoolWrapper, DescriptorSetWrapper>(
+            device, descriptor_pool, &descriptor_set, GetNextTrackedHandleId);
+
+        auto* set_wrapper   = GetWrapper<DescriptorSetWrapper>(descriptor_set);
+        set_wrapper->device = objects.GetDeviceWrapper();
+
+        vulkan_state_info::DescriptorInfo info;
+        info.type                       = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+        info.count                      = descriptor_count;
+        info.written                    = std::make_unique<bool[]>(descriptor_count);
+        info.handle_ids                 = std::make_unique<gfxrecon::format::HandleId[]>(descriptor_count);
+        info.sampler_ids                = std::make_unique<gfxrecon::format::HandleId[]>(descriptor_count);
+        info.images                     = std::make_unique<VkDescriptorImageInfo[]>(descriptor_count);
+        info.storage_images             = std::make_unique<VkDescriptorImageInfo[]>(descriptor_count);
+        info.buffers                    = std::make_unique<VkDescriptorBufferInfo[]>(descriptor_count);
+        info.storage_buffers            = std::make_unique<VkDescriptorBufferInfo[]>(descriptor_count);
+        info.uniform_texel_buffer_views = std::make_unique<VkBufferView[]>(descriptor_count);
+        info.storage_texel_buffer_views = std::make_unique<VkBufferView[]>(descriptor_count);
+        info.acceleration_structures    = std::make_unique<VkAccelerationStructureKHR[]>(descriptor_count);
+        info.mutable_type               = std::make_unique<VkDescriptorType[]>(descriptor_count);
+        std::fill(info.written.get(), info.written.get() + descriptor_count, false);
+        std::fill(info.mutable_type.get(), info.mutable_type.get() + descriptor_count, VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+        set_wrapper->bindings.emplace(0, std::move(info));
+    }
+
+    ~MutableDescriptorSetObjects()
+    {
+        using namespace gfxrecon::encode::vulkan_wrappers;
+
+        for (VkSampler sampler : samplers)
+        {
+            DestroyWrappedHandle<SamplerWrapper>(sampler);
+        }
+        for (VkImageView view : image_views)
+        {
+            DestroyWrappedHandle<ImageViewWrapper>(view);
+        }
+        for (VkBufferView view : buffer_views)
+        {
+            DestroyWrappedHandle<BufferViewWrapper>(view);
+        }
+        DestroyWrappedHandle<DescriptorSetWrapper>(descriptor_set);
+        DestroyWrappedHandle<DescriptorSetLayoutWrapper>(descriptor_set_layout);
+        DestroyWrappedHandle<DescriptorPoolWrapper>(descriptor_pool);
+    }
+
+    VkBufferView CreateBufferView(VkBuffer buffer)
+    {
+        using namespace gfxrecon::encode::vulkan_wrappers;
+
+        VkBufferView view = gfxrecon::format::FromHandleId<VkBufferView>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, NoParentWrapper, BufferViewWrapper>(
+            objects.GetDevice(), NoParentWrapper::kHandleValue, &view, GetNextTrackedHandleId);
+        GetWrapper<BufferViewWrapper>(view)->buffer = GetWrapper<BufferWrapper>(buffer);
+        buffer_views.push_back(view);
+        return view;
+    }
+
+    VkImageView CreateImageView(VkImage image)
+    {
+        using namespace gfxrecon::encode::vulkan_wrappers;
+
+        VkImageView view = gfxrecon::format::FromHandleId<VkImageView>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, NoParentWrapper, ImageViewWrapper>(
+            objects.GetDevice(), NoParentWrapper::kHandleValue, &view, GetNextTrackedHandleId);
+        GetWrapper<ImageViewWrapper>(view)->image = GetWrapper<ImageWrapper>(image);
+        image_views.push_back(view);
+        return view;
+    }
+
+    VkSampler CreateSampler()
+    {
+        using namespace gfxrecon::encode::vulkan_wrappers;
+
+        VkSampler sampler = gfxrecon::format::FromHandleId<VkSampler>(NextHandleValue());
+        CreateWrappedHandle<DeviceWrapper, NoParentWrapper, SamplerWrapper>(
+            objects.GetDevice(), NoParentWrapper::kHandleValue, &sampler, GetNextTrackedHandleId);
+        samplers.push_back(sampler);
+        return sampler;
+    }
+
+    const gfxrecon::encode::vulkan_state_info::DescriptorInfo& Binding0() const
+    {
+        using namespace gfxrecon::encode::vulkan_wrappers;
+        return GetWrapper<DescriptorSetWrapper>(descriptor_set)->bindings.at(0);
+    }
+
+  private:
+    uint64_t NextHandleValue() { return ++next_handle_value_; }
+    uint64_t next_handle_value_{ 0x20000 };
+};
+} // namespace
+
+TEST_CASE("TrackUpdateDescriptorSets stores mutable texel buffer views by write descriptorType",
+          "[VulkanStateTracker][MutableDescriptor]")
+{
+    using namespace gfxrecon::encode::vulkan_wrappers;
+
+    MutableDescriptorSetObjects fixture(2);
+    const VkBuffer              uniform_buf  = fixture.objects.CreateBuffer();
+    const VkBuffer              storage_buf  = fixture.objects.CreateBuffer();
+    const VkBufferView          uniform_view = fixture.CreateBufferView(uniform_buf);
+    const VkBufferView          storage_view = fixture.CreateBufferView(storage_buf);
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet           = fixture.descriptor_set;
+    writes[0].dstBinding       = 0;
+    writes[0].dstArrayElement  = 0;
+    writes[0].descriptorCount  = 1;
+    writes[0].descriptorType   = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    writes[0].pTexelBufferView = &uniform_view;
+
+    writes[1].sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet           = fixture.descriptor_set;
+    writes[1].dstBinding       = 0;
+    writes[1].dstArrayElement  = 1;
+    writes[1].descriptorCount  = 1;
+    writes[1].descriptorType   = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    writes[1].pTexelBufferView = &storage_view;
+
+    fixture.tracker.TrackUpdateDescriptorSets(2, writes, 0, nullptr);
+
+    const auto& binding = fixture.Binding0();
+    CHECK(binding.written[0]);
+    CHECK(binding.mutable_type[0] == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+    CHECK(binding.uniform_texel_buffer_views[0] == uniform_view);
+    CHECK(binding.storage_texel_buffer_views[0] == VK_NULL_HANDLE);
+    CHECK(binding.handle_ids[0] == GetWrappedId<BufferViewWrapper>(uniform_view));
+
+    CHECK(binding.written[1]);
+    CHECK(binding.mutable_type[1] == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    CHECK(binding.storage_texel_buffer_views[1] == storage_view);
+    CHECK(binding.uniform_texel_buffer_views[1] == VK_NULL_HANDLE);
+    CHECK(binding.handle_ids[1] == GetWrappedId<BufferViewWrapper>(storage_view));
+}
+
+TEST_CASE("TrackUpdateDescriptorSetWithTemplate updates mutable descriptors using entry type",
+          "[VulkanStateTracker][MutableDescriptor]")
+{
+    using namespace gfxrecon::encode;
+    using namespace gfxrecon::encode::vulkan_wrappers;
+
+    MutableDescriptorSetObjects      fixture(7);
+    const VkImage                    sampled_img  = fixture.objects.CreateImage();
+    const VkImage                    storage_img  = fixture.objects.CreateImage();
+    const VkImageView                sampled_view = fixture.CreateImageView(sampled_img);
+    const VkImageView                storage_view = fixture.CreateImageView(storage_img);
+    const VkSampler                  sampler      = fixture.CreateSampler();
+    const VkBuffer                   uniform_buf  = fixture.objects.CreateBuffer();
+    const VkBuffer                   storage_buf  = fixture.objects.CreateBuffer();
+    const VkBufferView               utex_view    = fixture.CreateBufferView(uniform_buf);
+    const VkBufferView               stex_view    = fixture.CreateBufferView(storage_buf);
+    const VkAccelerationStructureKHR accel        = fixture.objects.CreateAccelerationStructure();
+
+    struct TemplateData
+    {
+        VkDescriptorImageInfo      combined_image;
+        VkDescriptorImageInfo      storage_image;
+        VkDescriptorBufferInfo     uniform_buffer;
+        VkDescriptorBufferInfo     storage_buffer;
+        VkBufferView               uniform_texel_view;
+        VkBufferView               storage_texel_view;
+        VkAccelerationStructureKHR accel_struct;
+    };
+
+    TemplateData data{};
+    data.combined_image     = { sampler, sampled_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    data.storage_image      = { VK_NULL_HANDLE, storage_view, VK_IMAGE_LAYOUT_GENERAL };
+    data.uniform_buffer     = { uniform_buf, 0, 256 };
+    data.storage_buffer     = { storage_buf, 64, 512 };
+    data.uniform_texel_view = utex_view;
+    data.storage_texel_view = stex_view;
+    data.accel_struct       = accel;
+
+    UpdateTemplateInfo info{};
+    info.image_info.push_back({ 0,
+                                0,
+                                1,
+                                offsetof(TemplateData, combined_image),
+                                sizeof(VkDescriptorImageInfo),
+                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER });
+    info.image_info.push_back({ 0,
+                                1,
+                                1,
+                                offsetof(TemplateData, storage_image),
+                                sizeof(VkDescriptorImageInfo),
+                                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE });
+    info.buffer_info.push_back({ 0,
+                                 2,
+                                 1,
+                                 offsetof(TemplateData, uniform_buffer),
+                                 sizeof(VkDescriptorBufferInfo),
+                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER });
+    info.buffer_info.push_back({ 0,
+                                 3,
+                                 1,
+                                 offsetof(TemplateData, storage_buffer),
+                                 sizeof(VkDescriptorBufferInfo),
+                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER });
+    info.texel_buffer_view.push_back({ 0,
+                                       4,
+                                       1,
+                                       offsetof(TemplateData, uniform_texel_view),
+                                       sizeof(VkBufferView),
+                                       VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER });
+    info.texel_buffer_view.push_back({ 0,
+                                       5,
+                                       1,
+                                       offsetof(TemplateData, storage_texel_view),
+                                       sizeof(VkBufferView),
+                                       VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER });
+    info.acceleration_structure_khr.push_back({ 0,
+                                                6,
+                                                1,
+                                                offsetof(TemplateData, accel_struct),
+                                                sizeof(VkAccelerationStructureKHR),
+                                                VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR });
+
+    fixture.tracker.TrackUpdateDescriptorSetWithTemplate(fixture.descriptor_set, &info, &data);
+
+    const auto& binding = fixture.Binding0();
+    CHECK(binding.mutable_type[0] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    CHECK(binding.images[0].imageView == sampled_view);
+    CHECK(binding.images[0].sampler == sampler);
+    CHECK(binding.sampler_ids[0] == GetWrappedId<SamplerWrapper>(sampler));
+    CHECK(binding.handle_ids[0] == GetWrappedId<ImageViewWrapper>(sampled_view));
+
+    CHECK(binding.mutable_type[1] == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    CHECK(binding.storage_images[1].imageView == storage_view);
+    CHECK(binding.handle_ids[1] == GetWrappedId<ImageViewWrapper>(storage_view));
+
+    CHECK(binding.mutable_type[2] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    CHECK(binding.buffers[2].buffer == uniform_buf);
+    CHECK(binding.buffers[2].range == 256);
+
+    CHECK(binding.mutable_type[3] == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    CHECK(binding.storage_buffers[3].buffer == storage_buf);
+    CHECK(binding.storage_buffers[3].offset == 64);
+
+    CHECK(binding.mutable_type[4] == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+    CHECK(binding.uniform_texel_buffer_views[4] == utex_view);
+    CHECK(binding.storage_texel_buffer_views[4] == VK_NULL_HANDLE);
+
+    CHECK(binding.mutable_type[5] == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    CHECK(binding.storage_texel_buffer_views[5] == stex_view);
+    CHECK(binding.uniform_texel_buffer_views[5] == VK_NULL_HANDLE);
+
+    CHECK(binding.mutable_type[6] == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+    CHECK(binding.acceleration_structures[6] == accel);
+    CHECK(binding.handle_ids[6] == GetWrappedId<AccelerationStructureKHRWrapper>(accel));
+}
+
+TEST_CASE("TrackPipelineDescriptors records modified assets from mutable storage descriptors",
+          "[VulkanStateTracker][MutableDescriptor]")
+{
+    using namespace gfxrecon::encode::vulkan_wrappers;
+
+    MutableDescriptorSetObjects fixture(7);
+    const VkCommandPool         pool         = fixture.objects.CreateCommandPool(0);
+    const VkCommandBuffer       cmd_buf      = fixture.objects.CreateCommandBuffer(pool);
+    const VkImage               sampled_img  = fixture.objects.CreateImage();
+    const VkImage               storage_img  = fixture.objects.CreateImage();
+    const VkImageView           sampled_view = fixture.CreateImageView(sampled_img);
+    const VkImageView           storage_view = fixture.CreateImageView(storage_img);
+    const VkBuffer              uniform_buf  = fixture.objects.CreateBuffer();
+    const VkBuffer              storage_buf  = fixture.objects.CreateBuffer();
+    const VkBuffer              utex_buf     = fixture.objects.CreateBuffer();
+    const VkBuffer              stex_buf     = fixture.objects.CreateBuffer();
+    const VkBufferView          utex_view    = fixture.CreateBufferView(utex_buf);
+    const VkBufferView          stex_view    = fixture.CreateBufferView(stex_buf);
+
+    VkDescriptorImageInfo  sampled_info{ VK_NULL_HANDLE, sampled_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo  storage_img_info{ VK_NULL_HANDLE, storage_view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorBufferInfo uniform_buf_info{ uniform_buf, 0, 256 };
+    VkDescriptorBufferInfo storage_buf_info{ storage_buf, 0, 256 };
+
+    VkWriteDescriptorSet writes[5]{};
+    writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                  nullptr,
+                  fixture.descriptor_set,
+                  0,
+                  0,
+                  1,
+                  VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                  &sampled_info,
+                  nullptr,
+                  nullptr };
+    writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                  nullptr,
+                  fixture.descriptor_set,
+                  0,
+                  1,
+                  1,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                  &storage_img_info,
+                  nullptr,
+                  nullptr };
+    writes[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fixture.descriptor_set, 0,      2, 1,
+                  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,      nullptr, &uniform_buf_info,      nullptr };
+    writes[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fixture.descriptor_set, 0,      3, 1,
+                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,      nullptr, &storage_buf_info,      nullptr };
+    writes[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                  nullptr,
+                  fixture.descriptor_set,
+                  0,
+                  4,
+                  1,
+                  VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                  nullptr,
+                  nullptr,
+                  &stex_view };
+    // Element 6 remains unwritten; element 5 verifies uniform texel buffer is not marked modified.
+    VkWriteDescriptorSet utex_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        nullptr,
+                                        fixture.descriptor_set,
+                                        0,
+                                        5,
+                                        1,
+                                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                        nullptr,
+                                        nullptr,
+                                        &utex_view };
+
+    fixture.tracker.TrackUpdateDescriptorSets(5, writes, 0, nullptr);
+    fixture.tracker.TrackUpdateDescriptorSets(1, &utex_write, 0, nullptr);
+
+    fixture.tracker.TrackCmdBindDescriptorSets(
+        cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, VK_NULL_HANDLE, 0, 1, &fixture.descriptor_set, 0, nullptr);
+    fixture.tracker.TrackCmdDispatch(cmd_buf, 1, 1, 1);
+
+    const auto& modified = GetWrapper<CommandBufferWrapper>(cmd_buf)->modified_assets;
+    CHECK(modified.count(GetWrapper<ImageWrapper>(storage_img)) == 1);
+    CHECK(modified.count(GetWrapper<BufferWrapper>(storage_buf)) == 1);
+    CHECK(modified.count(GetWrapper<BufferWrapper>(stex_buf)) == 1);
+    CHECK(modified.count(GetWrapper<ImageWrapper>(sampled_img)) == 0);
+    CHECK(modified.count(GetWrapper<BufferWrapper>(uniform_buf)) == 0);
+    CHECK(modified.count(GetWrapper<BufferWrapper>(utex_buf)) == 0);
+
+    // Overwrite slot 0 (SAMPLED_IMAGE -> STORAGE_TEXEL_BUFFER) and slot 3 (STORAGE_BUFFER -> UNIFORM_BUFFER),
+    // then verify a fresh command buffer sees only the active mutable storage descriptors.
+    const VkBuffer        replacement_stex_buf  = fixture.objects.CreateBuffer();
+    const VkBufferView    replacement_stex_view = fixture.CreateBufferView(replacement_stex_buf);
+    const VkCommandBuffer cmd_buf2              = fixture.objects.CreateCommandBuffer(pool);
+
+    VkWriteDescriptorSet overwrites[2]{};
+    overwrites[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                      nullptr,
+                      fixture.descriptor_set,
+                      0,
+                      0,
+                      1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                      nullptr,
+                      nullptr,
+                      &replacement_stex_view };
+    overwrites[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fixture.descriptor_set, 0,      3, 1,
+                      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,      nullptr, &uniform_buf_info,      nullptr };
+
+    fixture.tracker.TrackUpdateDescriptorSets(2, overwrites, 0, nullptr);
+    fixture.tracker.TrackCmdBindDescriptorSets(
+        cmd_buf2, VK_PIPELINE_BIND_POINT_COMPUTE, VK_NULL_HANDLE, 0, 1, &fixture.descriptor_set, 0, nullptr);
+    fixture.tracker.TrackCmdDispatch(cmd_buf2, 1, 1, 1);
+
+    const auto& binding = fixture.Binding0();
+    CHECK(binding.mutable_type[0] == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    CHECK(binding.storage_texel_buffer_views[0] == replacement_stex_view);
+    CHECK(binding.mutable_type[3] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    CHECK(binding.buffers[3].buffer == uniform_buf);
+
+    const auto& modified2 = GetWrapper<CommandBufferWrapper>(cmd_buf2)->modified_assets;
+    CHECK(modified2.count(GetWrapper<BufferWrapper>(replacement_stex_buf)) == 1);
+    CHECK(modified2.count(GetWrapper<ImageWrapper>(storage_img)) == 1);
+    CHECK(modified2.count(GetWrapper<BufferWrapper>(stex_buf)) == 1);
+    CHECK(modified2.count(GetWrapper<BufferWrapper>(storage_buf)) == 0);
+}
